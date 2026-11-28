@@ -52,6 +52,66 @@ def compute_coc(disp, z_focus, max_blur, dof_zone, fg_scale, falloff=1.0, back_e
     return max_blur * (fg_scale * t_near - t_far)
 
 
+class Lens:
+    """Full-frame-equivalent thin-lens description of the target look and the source camera."""
+
+    SENSOR_LONG_MM = 36.0
+
+    def __init__(self, focal_mm, f_number, focus_m, source_f_number, background_m, frame_hw):
+        self.f, self.N, self.S = float(focal_mm), float(f_number), float(focus_m) * 1000.0
+        self.N_src = float(source_f_number)
+        self.bg_mm = max(float(background_m) * 1000.0, self.S * 1.05)
+        H, W = frame_hw
+        # the 36 mm full-frame side maps to the LONG side of the frame: height for vertical 9:16
+        # footage, width for landscape -> blur radius is never over-scaled on portrait video
+        self.orientation = "portrait" if H > W else "landscape"
+        self.px_per_mm = (H if H > W else W) / self.SENSOR_LONG_MM
+
+    def coc_radius_px(self, dD_per_mm, f_number):
+        """Blur-disk radius in pixels for an inverse-depth offset |1/z - 1/S| (1/mm)."""
+        k = self.f * self.f * self.S / (f_number * (self.S - self.f))   # mm^2
+        return 0.5 * k * dD_per_mm * self.px_per_mm
+
+    def describe(self):
+        return (f"{self.f:.0f}mm f/{self.N:g} @ {self.S / 1000:.2f}m (source f/{self.N_src:g}), "
+                f"background {self.bg_mm / 1000:.1f}m, {self.orientation} {self.px_per_mm:.2f}px/mm")
+
+
+def _smoothstep(e0, e1, x):
+    t = ((x - e0) / max(e1 - e0, 1e-6)).clamp(0, 1)
+    return t * t * (3 - 2 * t)
+
+
+def compute_coc_physical(disp, z_focus, lens, dof_zone, fg_scale, back_extent=None, max_px=80.0,
+                         ramp=0.04):
+    """Signed *added* CoC radius (px) from a calibrated thin-lens model.
+
+    Metric inverse depth: VDA disparity is affine in 1/z. Two anchors fix the transform per frame:
+    the tracked face (z_focus) is at the focus distance S, and the far end of the shot's depth range
+    (normalised disparity 0) is at the background distance. Then
+
+        c_target = f^2 S / (N (S - f)) * |1/z - 1/S|          (sensor mm, diameter)
+        c_added  = sqrt(max(0, c_target^2 - c_source^2))     (source already has f/N_src blur)
+
+    The in-focus zone / head lock act as a smooth mask (face, glasses, beard, iqal stay sharp), and
+    the near field is attenuated by fg_scale.
+    """
+    D_f = 1.0 / lens.S
+    D_bg = 1.0 / lens.bg_mm
+    k = (D_f - D_bg) / max(z_focus, 0.05)                       # (1/mm) per normalised unit
+    s = disp - z_focus
+    D = (D_f + s * k).clamp(min=0.0)
+    dD = (D - D_f).abs()
+    r_t = lens.coc_radius_px(dD, lens.N)
+    r_s = lens.coc_radius_px(dD, lens.N_src)
+    r_add = (r_t * r_t - r_s * r_s).clamp(min=0).sqrt()
+    h = dof_zone * 0.5
+    hb = max(h, back_extent) if back_extent is not None else h
+    far = r_add * _smoothstep(hb, hb + ramp, -s)
+    near = fg_scale * r_add * _smoothstep(h, h + ramp, s)
+    return torch.where(s > 0, near, -far).clamp(-max_px, max_px)
+
+
 def _layer_levels(max_r):
     """Radii with ~12% relative spacing (<= ~1.5 px at small radii) -> no visible banding."""
     lv, r = [0.0], 1.0

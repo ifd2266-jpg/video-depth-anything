@@ -36,14 +36,24 @@ def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--input", required=True)
     p.add_argument("--output", required=True, help="output video path (preview images go next to it)")
-    p.add_argument("--max-blur", type=float, default=26.0,
-                   help="max CoC radius in px at 1080 px short side (scaled with resolution)")
+    # --- calibrated thin-lens model (default; tuned for vivo X300 Pro 3.5x ~85mm-eq, vertical) ---
+    p.add_argument("--coc-model", choices=["physical", "artistic"], default="physical",
+                   help="physical: calibrated thin lens + differential blur; artistic: normalised ramp")
+    p.add_argument("--focal-length", type=float, default=85.0, help="target FF-equivalent focal length (mm)")
+    p.add_argument("--aperture", type=float, default=2.8, help="target FF-equivalent f-number")
+    p.add_argument("--focus-distance-m", type=float, default=3.2, help="camera-to-subject distance (m)")
+    p.add_argument("--source-aperture", type=float, default=9.5,
+                   help="FF-equivalent f-number of the source camera's native DoF (blur already present)")
+    p.add_argument("--background-distance-m", type=float, default=8.0,
+                   help="distance (m) of the far end of each shot's depth range (2nd metric anchor)")
+    p.add_argument("--max-blur", type=float, default=None,
+                   help="CoC radius cap in px at 1080 px short side (physical default 60 = safety cap; "
+                        "artistic default 26 = target max)")
     p.add_argument("--dof-zone", type=float, default=0.10,
                    help="in-focus deadzone width in normalised disparity units (0-1)")
-    p.add_argument("--fg-blur-scale", type=float, default=0.35, help="near-field blur ratio vs far field")
+    p.add_argument("--fg-blur-scale", type=float, default=0.30, help="near-field blur attenuation")
     p.add_argument("--highlight-boost", type=float, default=0.6, help="bokeh highlight boost + bloom (0=off)")
-    p.add_argument("--falloff", type=float, default=0.85,
-                   help="CoC falloff exponent (1=strictly linear in disparity, <1 = faster onset)")
+    p.add_argument("--falloff", type=float, default=0.85, help="artistic model only: CoC curve exponent")
     p.add_argument("--grain", type=float, default=1.0, help="grain re-injection strength (0=off)")
     p.add_argument("--temporal", type=float, default=0.5, help="flow-aware temporal depth smoothing 0-0.9")
     p.add_argument("--focus-min-cutoff", type=float, default=0.4, help="One-Euro min cutoff (Hz)")
@@ -54,6 +64,8 @@ def parse_args():
     p.add_argument("--preview-only", action="store_true")
     p.add_argument("--preview-times", type=str, default="1.0,8.0",
                    help="comma-separated seconds for preview frames")
+    p.add_argument("--preview-apertures", type=str, default="2.8,1.8",
+                   help="physical model: f-numbers compared in --preview-only (e.g. 2.8,1.8)")
     p.add_argument("--encoder", choices=["vits", "vitb", "vitl"], default="vitl")
     p.add_argument("--input-size", type=int, default=518)
     p.add_argument("--fp32", action="store_true", help="disable mixed precision for the depth model")
@@ -63,7 +75,10 @@ def parse_args():
     p.add_argument("--crf", type=int, default=12)
     p.add_argument("--preset", default="slow")
     p.add_argument("--seed", type=int, default=0)
-    return p.parse_args()
+    a = p.parse_args()
+    if a.max_blur is None:
+        a.max_blur = 60.0 if a.coc_model == "physical" else 26.0
+    return a
 
 
 def file_key(path):
@@ -90,18 +105,37 @@ class ShotProcessor:
         self.boxes = smooth_boxes(track_subject(dets, frames[0].shape))
         self.n_faces = sum(1 for d in dets if d)
         self.max_blur = args.max_blur * scale
+        H, W = frames[0].shape[:2]
+        self.lens = B.Lens(args.focal_length, args.aperture, args.focus_distance_m, args.source_aperture,
+                           args.background_distance_m, (H, W))
         self.grain_sigma = B.estimate_grain(frames[:: max(1, len(frames) // 4)][:4])
         self.gen = torch.Generator().manual_seed(args.seed)
 
-    def process(self, i):
-        """Must be called with consecutive i (temporal state). Returns dict of results."""
-        a = self.args
-        rgb = self.frames[i]
-        disp = self.refiner.refine(rgb, self.norm(self.raw[i]))
+    def analyze(self, i):
+        """Depth refinement + focus tracking. Must be called with consecutive i (temporal state)."""
+        disp = self.refiner.refine(self.frames[i], self.norm(self.raw[i]))
         z_raw = sample_focus(disp.cpu().numpy(), self.boxes[i])
         z = self.euro(z_raw)
         back = self._back(disp, i, z)
-        coc = B.compute_coc(disp, z, self.max_blur, a.dof_zone, a.fg_blur_scale, a.falloff, back)
+        return dict(i=i, disp=disp, z=z, z_raw=z_raw, back=back, box=self.boxes[i])
+
+    def coc(self, st, aperture=None):
+        a = self.args
+        if a.coc_model == "artistic":
+            return B.compute_coc(st["disp"], st["z"], self.max_blur, a.dof_zone, a.fg_blur_scale,
+                                 a.falloff, st["back"])
+        if aperture is not None:
+            self.lens.N = float(aperture)
+        return B.compute_coc_physical(st["disp"], st["z"], self.lens, a.dof_zone, a.fg_blur_scale,
+                                      st["back"], self.max_blur)
+
+    def process(self, i, aperture=None):
+        return self.render(self.analyze(i), aperture)
+
+    def render(self, st, aperture=None):
+        a = self.args
+        rgb = self.frames[st["i"]]
+        coc = self.coc(st, aperture)
         img = torch.from_numpy(rgb).to(self.device).permute(2, 0, 1).float() / 255.0
         lin = B.srgb_to_linear(img)
         out = B.render_bokeh(lin, coc, a.highlight_boost)
@@ -109,7 +143,7 @@ class ShotProcessor:
         out = B.linear_to_srgb(B.soft_clip(out))
         out = B.add_grain(out, coc, self.grain_sigma, a.grain, self.gen)
         out_u8 = (out.clamp(0, 1) * 255.0 + 0.5).byte().permute(1, 2, 0).cpu().numpy()
-        return dict(out=out_u8, disp=disp, coc=coc, z=z, z_raw=z_raw, box=self.boxes[i], back=back)
+        return dict(st, out=out_u8, coc=coc, aperture=self.lens.N)
 
     def _back(self, disp, i, z):
         """Smoothed far half-width of the focus zone that keeps the head (iqal, headdress) sharp."""
@@ -123,7 +157,7 @@ class ShotProcessor:
         return self.euro_back(self.back)
 
 
-def diag_panel(rgb, res, shot_id, t):
+def diag_panel(rgb, res, shot_id, t, lens_txt=None):
     H, W = rgb.shape[:2]
     d = (res["disp"].cpu().numpy() * 255).astype(np.uint8)
     dv = cv2.cvtColor(cv2.applyColorMap(d, cv2.COLORMAP_INFERNO), cv2.COLOR_BGR2RGB)
@@ -140,12 +174,18 @@ def diag_panel(rgb, res, shot_id, t):
     for k, s in enumerate(lab):
         cv2.putText(dv, s, (24, 60 + 52 * k), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (0, 0, 0), 8, cv2.LINE_AA)
         cv2.putText(dv, s, (24, 60 + 52 * k), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (255, 255, 255), 3, cv2.LINE_AA)
+    out = res["out"].copy()
+    if lens_txt:
+        box = out[0:40 + 52 * len(lens_txt), 0:min(W, 900)]
+        box[:] = (box.astype(np.float32) * 0.45).astype(np.uint8)       # dark backing for legibility
+        for k, s in enumerate(lens_txt):
+            cv2.putText(out, s, (24, 60 + 52 * k), cv2.FONT_HERSHEY_SIMPLEX, 1.3, (255, 255, 255), 3, cv2.LINE_AA)
     sep = np.full((H, 12, 3), 255, np.uint8)
-    return np.concatenate([rgb, sep, dv, sep, res["out"]], 1)
+    return np.concatenate([rgb, sep, dv, sep, out], 1)
 
 
-def zoom_panel(rgb, res):
-    """1:1 crops around the face/foreground boundary to judge edges (original | bokeh)."""
+def zoom_panel(rgb, res, others=()):
+    """1:1 crops around the face/foreground boundary to judge edges (original | bokeh [| ...])."""
     H, W = rgb.shape[:2]
     if res["box"] is not None:
         x, y, w, h = map(int, res["box"])
@@ -154,8 +194,16 @@ def zoom_panel(rgb, res):
         cx, cy = W // 2, H // 3
     cw, ch = 540, 720
     x0 = int(np.clip(cx - cw * 0.6, 0, W - cw)); y0 = int(np.clip(cy - ch * 0.45, 0, H - ch))
-    a = rgb[y0:y0 + ch, x0:x0 + cw]; b = res["out"][y0:y0 + ch, x0:x0 + cw]
-    return np.concatenate([a, np.full((ch, 8, 3), 255, np.uint8), b], 1)
+    tiles = [rgb] + [r["out"] for r in (res,) + tuple(others)]
+    sep = np.full((ch, 8, 3), 255, np.uint8)
+    row = []
+    for k, t in enumerate(tiles):
+        c = t[y0:y0 + ch, x0:x0 + cw].copy()
+        lab = "original" if k == 0 else f"f/{(res, *others)[k - 1]['aperture']:g}"
+        cv2.putText(c, lab, (16, 44), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 0, 0), 7, cv2.LINE_AA)
+        cv2.putText(c, lab, (16, 44), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255, 255, 255), 2, cv2.LINE_AA)
+        row += [c, sep]
+    return np.concatenate(row[:-1], 1)
 
 
 def main():
@@ -173,6 +221,8 @@ def main():
     H, W = frames.shape[1:3]
     scale = min(H, W) / 1080.0
     shots, black = detect_shots(frames)
+    if a.coc_model == "physical":
+        print(f"[lens] {B.Lens(a.focal_length, a.aperture, a.focus_distance_m, a.source_aperture, a.background_distance_m, (H, W)).describe()}")
     print(f"[scenes] {n} frames, {int(black.sum())} black, shots: " +
           ", ".join(f"#{k}:{s}-{e - 1} ({s / fps:.2f}-{(e - 1) / fps:.2f}s)" for k, (s, e) in enumerate(shots)))
 
@@ -205,19 +255,33 @@ def main():
                 print(f"[preview] shot {sid}: depth on local window {ws}-{we - 1} ({a.encoder})")
                 raw = est.infer(frames[ws:we], fps, cache_key=f"{vkey}_{ws}_{we}")
             proc = ShotProcessor(a, device, frames[ws:we], raw, face_det, fps, scale)
-            # warm temporal + focus state on the frames leading to the target
-            res = None
-            for j in range(0, fi - ws + 1):
+            # warm temporal + focus state on the frames leading to the target, then render the
+            # target frame once per aperture on identical depth/focus
+            for j in range(0, fi - ws):
+                proc.analyze(j)
+            st = proc.analyze(fi - ws)
+            apertures = ([float(x) for x in a.preview_apertures.split(",")]
+                         if a.coc_model == "physical" else [None])
+            results = []
+            for ap in apertures:
                 tr = time.time()
-                res = proc.process(j) if j == fi - ws else _warm(proc, j)
-            print(f"[preview] render time for one frame: {time.time() - tr:.2f}s")
-            panel = diag_panel(frames[fi], res, sid, fi / fps)
-            p1 = os.path.join(out_dir, f"{stem}_preview_shot{sid}_{fi:04d}.jpg")
-            cv2.imwrite(p1, cv2.cvtColor(panel, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 93])
+                res = proc.render(st, ap)
+                results.append(res)
+                tag = f"_f{ap:g}" if ap is not None else ""
+                lens_txt = None
+                if ap is not None:
+                    bgc = float(-res["coc"].min())
+                    lens_txt = [f"{a.focal_length:g}mm f/{ap:g}  (src f/{a.source_aperture:g})",
+                                f"focus {a.focus_distance_m:g}m  bg {a.background_distance_m:g}m",
+                                f"max added CoC {bgc:.1f}px  {proc.lens.px_per_mm:.1f}px/mm"]
+                panel = diag_panel(frames[fi], res, sid, fi / fps, lens_txt)
+                p1 = os.path.join(out_dir, f"{stem}_preview_shot{sid}_{fi:04d}{tag}.jpg")
+                cv2.imwrite(p1, cv2.cvtColor(panel, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 93])
+                print(f"[preview] frame {fi}{tag}: z_focus={res['z']:.3f}, far CoC max {float(-res['coc'].min()):.1f}px, "
+                      f"near CoC max {float(res['coc'].max()):.1f}px, render {time.time() - tr:.1f}s -> {p1}")
             p2 = os.path.join(out_dir, f"{stem}_preview_shot{sid}_{fi:04d}_zoom.png")
-            cv2.imwrite(p2, cv2.cvtColor(zoom_panel(frames[fi], res), cv2.COLOR_RGB2BGR))
-            print(f"[preview] frame {fi}: z_focus={res['z']:.3f}, faces found in {proc.n_faces}/{we - ws} "
-                  f"frames, grain sigma={proc.grain_sigma * 255:.2f}/255 -> {p1}")
+            cv2.imwrite(p2, cv2.cvtColor(zoom_panel(frames[fi], results[0], results[1:]), cv2.COLOR_RGB2BGR))
+            print(f"[preview] faces found in {proc.n_faces}/{we - ws} frames -> {p2}")
         print(f"[done] {time.time() - t0:.1f}s")
         return
 
@@ -250,14 +314,6 @@ def main():
     np.savetxt(os.path.splitext(a.output)[0] + "_focus_log.csv", np.array(log), delimiter=",",
                header="frame,shot,z_raw,z_focus", fmt=["%d", "%d", "%.4f", "%.4f"])
     print(f"[done] {a.output}  ({time.time() - t0:.0f}s)")
-
-
-def _warm(proc, j):
-    """Advance temporal depth + focus filter state without rendering."""
-    disp = proc.refiner.refine(proc.frames[j], proc.norm(proc.raw[j]))
-    z = proc.euro(sample_focus(disp.cpu().numpy(), proc.boxes[j]))
-    proc._back(disp, j, z)
-    return None
 
 
 if __name__ == "__main__":
