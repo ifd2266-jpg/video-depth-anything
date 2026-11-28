@@ -83,33 +83,55 @@ def _smoothstep(e0, e1, x):
 
 
 def compute_coc_physical(disp, z_focus, lens, dof_zone, fg_scale, back_extent=None, max_px=80.0,
-                         ramp=0.04):
+                         ramp=0.04, zone_ref="focus", soft_cap=False):
     """Signed *added* CoC radius (px) from a calibrated thin-lens model.
 
     Metric inverse depth: VDA disparity is affine in 1/z. Two anchors fix the transform per frame:
-    the tracked face (z_focus) is at the focus distance S, and the far end of the shot's depth range
+    the focus subject (z_focus) is at the focus distance S, and the far end of the shot's depth range
     (normalised disparity 0) is at the background distance. Then
 
         c_target = f^2 S / (N (S - f)) * |1/z - 1/S|          (sensor mm, diameter)
         c_added  = sqrt(max(0, c_target^2 - c_source^2))     (source already has f/N_src blur)
 
-    The in-focus zone / head lock act as a smooth mask (face, glasses, beard, iqal stay sharp), and
-    the near field is attenuated by fg_scale.
+    zone_ref="focus": |1/z - 1/S| is measured from the focal plane and the in-focus zone is a mask
+    (blur jumps to its physical value over `ramp` just outside the zone) -- right for portraits
+    where the zone is thin.
+    zone_ref="edge": |1/z - 1/S| is measured from the near/far EDGE of the in-focus zone, i.e. the
+    zone behaves like a genuinely deeper depth of field and blur grows smoothly and progressively
+    from 0 at its boundary. Use it when the zone is deliberately wide (close-up product shots where
+    the literal f/2.8 DoF at 0.55 m is < 1 cm and would cut the product in half).
+
+    soft_cap: saturate the added radius smoothly (max_px * tanh(r / max_px)) instead of clipping:
+    small CoCs are untouched, large ones roll off -> no over-blur, but f/4 vs f/2.8 stay distinct
+    in the far background (a hard clip would make them identical there).
     """
+    cap = (lambda r: max_px * torch.tanh(r / max_px)) if soft_cap else (lambda r: r.clamp(max=max_px))
     D_f = 1.0 / lens.S
     D_bg = 1.0 / lens.bg_mm
     k = (D_f - D_bg) / max(z_focus, 0.05)                       # (1/mm) per normalised unit
     s = disp - z_focus
+    h = dof_zone * 0.5
+    hb = max(h, back_extent) if back_extent is not None else h
+    if zone_ref == "edge":
+        far_x = (-s - hb).clamp(min=0)
+        near_x = (s - h).clamp(min=0)
+        # metric inverse-depth offset from the zone edge (far side cannot pass infinity: D >= 0)
+        dD_far = torch.minimum(far_x * k, torch.full_like(far_x, D_f) - hb * k)
+        dD_near = near_x * k
+        dD = torch.where(s > 0, dD_near, dD_far.clamp(min=0))
+        r_t = lens.coc_radius_px(dD, lens.N)
+        r_s = lens.coc_radius_px(dD, lens.N_src)
+        r_add = (r_t * r_t - r_s * r_s).clamp(min=0).sqrt()
+        r_add = cap(r_add)
+        return torch.where(s > 0, fg_scale * r_add, -r_add)
     D = (D_f + s * k).clamp(min=0.0)
     dD = (D - D_f).abs()
     r_t = lens.coc_radius_px(dD, lens.N)
     r_s = lens.coc_radius_px(dD, lens.N_src)
-    r_add = (r_t * r_t - r_s * r_s).clamp(min=0).sqrt()
-    h = dof_zone * 0.5
-    hb = max(h, back_extent) if back_extent is not None else h
+    r_add = cap((r_t * r_t - r_s * r_s).clamp(min=0).sqrt())
     far = r_add * _smoothstep(hb, hb + ramp, -s)
     near = fg_scale * r_add * _smoothstep(h, h + ramp, s)
-    return torch.where(s > 0, near, -far).clamp(-max_px, max_px)
+    return torch.where(s > 0, near, -far)
 
 
 def _layer_levels(max_r):
@@ -124,16 +146,43 @@ def _layer_levels(max_r):
 
 _KCACHE = {}
 
+# Aperture: 0 blades = perfect circle. Sony FE 70-200mm F2.8 GM OSS II: 11 rounded blades -> an
+# almost circular disk with a faint hendecagon outline (stays round when stopped down to f/4).
+APERTURE = dict(blades=0, roundness=0.75, rotation_deg=8.0)
+
+
+def set_aperture(blades=0, roundness=0.75, rotation_deg=8.0):
+    APERTURE.update(blades=int(blades), roundness=float(roundness), rotation_deg=float(rotation_deg))
+    _KCACHE.clear()
+
+
+def _aperture_radius(theta, radius):
+    """Boundary radius of a rounded regular n-gon of circumradius ~radius (equal-area to the disk)."""
+    n = APERTURE["blades"]
+    if n < 3:
+        return torch.full_like(theta, radius)
+    seg = 2 * math.pi / n
+    t = torch.remainder(theta - math.radians(APERTURE["rotation_deg"]), seg) - seg / 2
+    poly = math.cos(math.pi / n) / torch.cos(t)              # 1 at vertices, cos(pi/n) mid-blade
+    rr = APERTURE["roundness"]
+    shape = rr + (1 - rr) * poly                              # rounded blades: blend toward circle
+    # equal-area normalisation (area = 1/2 ∫ r(θ)^2 dθ) -> same perceived blur size as the disk
+    th = torch.linspace(0, seg, 721)[:-1] - seg / 2
+    sh = rr + (1 - rr) * math.cos(math.pi / n) / torch.cos(th)
+    norm = 1.0 / math.sqrt(float((sh * sh).mean()))
+    return radius * shape * norm
+
 
 def disk_kernel(radius, device):
     key = (round(float(radius), 3), str(device))
     if key not in _KCACHE:
-        R = int(math.ceil(radius + 1))
+        R = int(math.ceil(radius * 1.1 + 1))
         y, x = torch.meshgrid(torch.arange(-R, R + 1, dtype=torch.float32),
                               torch.arange(-R, R + 1, dtype=torch.float32), indexing="ij")
         dist = torch.sqrt(x * x + y * y)
-        k = (radius + 0.5 - dist).clamp(0, 1)          # anti-aliased circular aperture
-        # very gentle centre weighting -> "creamy" (no onion-ring / soap-bubble rim)
+        edge = _aperture_radius(torch.atan2(y, x), float(radius))
+        k = (edge + 0.5 - dist).clamp(0, 1)            # anti-aliased aperture outline
+        # very gentle centre weighting -> "creamy" (no onion-ring / soap-bubble rim; GM XA look)
         k = k * (1.0 - 0.12 * (dist / max(radius, 1e-3)).clamp(0, 1) ** 2)
         _KCACHE[key] = (k / k.sum()).to(device)
     return _KCACHE[key]

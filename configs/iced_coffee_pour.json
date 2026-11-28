@@ -1,0 +1,22 @@
+{
+  "_doc": "Protection prompts for video_1.mov (vivo X300 Pro 3.5x, 1080x1920, iced coffee pour). All coordinates are normalised [0,1] (x right, y down). subject = static hero product, segmented once on ref_time where the glass is full/opaque, then convex-hulled and carried to every frame by the camera-motion fit on static_region. occluders = near objects in front of the subject (keep their own depth -> foreground bokeh). tracked = moving parts, SAM2 video tracking from point prompts at 'time'. corridor = optical-flow motion mask between pitcher and glass rim.",
+  "ref_time": 13.2,
+  "subject": {
+    "box": [0.185, 0.333, 0.782, 0.747],
+    "pos": [[0.481, 0.521], [0.352, 0.521], [0.648, 0.417]],
+    "neg": [[0.648, 0.781]]
+  },
+  "occluders": [
+    {"name": "pastry_dish", "box": [0.329, 0.677, 1.0, 0.865]}
+  ],
+  "tracked": [
+    {"name": "pitcher", "time": 1.0,
+     "pos": [[0.167, 0.417], [0.139, 0.339], [0.231, 0.469]],
+     "neg": [[0.278, 0.078], [0.648, 0.094], [0.880, 0.234], [0.880, 0.520], [0.398, 0.250]]},
+    {"name": "pour_stream_foam_ice", "time": 1.0,
+     "pos": [[0.398, 0.250], [0.444, 0.417], [0.444, 0.365]],
+     "neg": [[0.278, 0.078], [0.880, 0.234], [0.167, 0.417]]}
+  ],
+  "corridor": {"height": 0.12, "below": 0.02, "widen": 0.04, "flow_px": 1.5},
+  "static_region": [0.0, 0.74, 1.0, 1.0]
+}
