@@ -306,8 +306,11 @@ class SubjectProtector:
     def occluder(self, i):
         return warp_mask(self.occ_ref, self.A[i], (self.H, self.W))
 
-    def _corridor(self, i, subj):
-        """Flow-based motion mask in the gap between the pitcher and the glass rim."""
+    def _corridor(self, i, subj, trk=None):
+        """Flow-based motion mask for the stream / falling ice in the gap between the pitcher and
+        the glass rim. Only DOWNWARD motion counts (a pour falls; the hand, sleeve and pitcher move
+        every which way), only in a narrow column around the stream, and wide blobs are rejected,
+        so moving background behind the spout can never be protected."""
         c = self.cfg["corridor"]
         ys, xs = np.nonzero(subj)
         if ys.size == 0 or c.get("height", 0) <= 0:
@@ -317,27 +320,45 @@ class SubjectProtector:
         x0 = int(max(0, rim.min() - c["widen"] * self.W)); x1 = int(min(self.W, rim.max() + c["widen"] * self.W))
         y0 = int(max(0, top - c["height"] * self.H)); y1 = int(min(self.H, top + c["below"] * self.H))
         s = 0.5
-        mag = np.zeros((self.H, self.W), np.float32)
-        for j in (i - 1, i + 1):
+        a = cv2.cvtColor(self.frames[i][y0:y1, x0:x1], cv2.COLOR_RGB2GRAY)
+        vy = np.zeros((y1 - y0, x1 - x0), np.float32)
+        for j, sign in ((i - 1, -1.0), (i + 1, 1.0)):
             if 0 <= j < self.T:
-                a = cv2.cvtColor(self.frames[i][y0:y1, x0:x1], cv2.COLOR_RGB2GRAY)
                 b = cv2.cvtColor(self.frames[j][y0:y1, x0:x1], cv2.COLOR_RGB2GRAY)
-                a = cv2.resize(a, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
-                b = cv2.resize(b, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
-                fl = self.dis.calc(a, b, None)
-                m = cv2.resize(np.sqrt((fl ** 2).sum(-1)) / s, (x1 - x0, y1 - y0))
-                mag[y0:y1, x0:x1] = np.maximum(mag[y0:y1, x0:x1], m)
+                fl = self.dis.calc(cv2.resize(a, None, fx=s, fy=s, interpolation=cv2.INTER_AREA),
+                                   cv2.resize(b, None, fx=s, fy=s, interpolation=cv2.INTER_AREA), None)
+                fl = cv2.resize(fl, (x1 - x0, y1 - y0)) / s * sign      # forward-time motion
+                down = np.where(fl[..., 1] > 1.5 * np.abs(fl[..., 0]), fl[..., 1], 0)
+                vy = np.maximum(vy, down)
         thr = c["flow_px"] * self.W / 1080.0
-        m = (mag > thr).astype(np.uint8)
-        k = max(3, int(0.012 * self.W) | 1)
+        m = np.zeros((self.H, self.W), np.uint8)
+        m[y0:y1, x0:x1] = vy > thr
+        # column around the stream: where the tracked pour mask crosses the rim band, else the
+        # column with the most downward motion
+        band = int(c.get("column", 0.035) * self.W)
+        cx = None
+        if trk is not None:
+            tx = np.nonzero(trk[max(0, top - int(0.03 * self.H)):top + int(0.01 * self.H), x0:x1].any(0))[0]
+            if tx.size:
+                cx = (x0 + tx.min(), x0 + tx.max())
+        if cx is None:
+            col = m[y0:y1].sum(0)
+            if col.max() == 0:
+                return np.zeros_like(subj)
+            k = int(np.argmax(np.convolve(col, np.ones(band), "same")))
+            cx = (k, k)
+        m[:, :max(0, cx[0] - band)] = 0
+        m[:, min(self.W, cx[1] + band):] = 0
+        k = max(3, int(0.008 * self.W) | 1)
         m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
         m = cv2.morphologyEx(m, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
         m = _fill_holes(m)
-        # keep only blobs touching the rim band (the stream / ice falling into the glass)
         n, lab, st, _ = cv2.connectedComponentsWithStats(m.astype(np.uint8), 8)
-        keep = np.zeros_like(m, bool)
+        keep = np.zeros(m.shape, bool)
         for k2 in range(1, n):
-            if st[k2, cv2.CC_STAT_TOP] + st[k2, cv2.CC_STAT_HEIGHT] >= top - 2 and st[k2, cv2.CC_STAT_AREA] > 30:
+            touches_rim = st[k2, cv2.CC_STAT_TOP] + st[k2, cv2.CC_STAT_HEIGHT] >= top - 2
+            narrow = st[k2, cv2.CC_STAT_WIDTH] <= c.get("max_width", 0.10) * self.W
+            if touches_rim and narrow and st[k2, cv2.CC_STAT_AREA] > 30:
                 keep |= lab == k2
         return keep
 
@@ -355,13 +376,35 @@ class SubjectProtector:
             trk = cv2.morphologyEx(trk.astype(np.uint8), cv2.MORPH_CLOSE,
                                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))).astype(bool)
             trk = _fill_holes(trk)
-        cor = self._corridor(i, subj)
-        m = (subj | trk | cor) & ~occ
-        res = dict(matte=m, subject=subj, tracked=trk, corridor=cor, occluder=occ)
+        cor = self._corridor(i, subj, trk)
+        soft = self._snap_tracked(i, trk)
+        trk_hard = soft > 0.5
+        m = (subj | trk_hard | cor) & ~occ
+        # depth blend weight: hard on the glass + corridor, edge-snapped soft alpha on tracked parts
+        alpha = np.maximum((subj | cor).astype(np.float32), soft) * (~occ)
+        res = dict(matte=m, alpha=alpha, subject=subj, tracked=trk_hard, corridor=cor, occluder=occ)
         if len(self._mcache) > 4:
             self._mcache.pop(next(iter(self._mcache)))
         self._mcache[i] = res
         return res
+
+    def _snap_tracked(self, i, trk, grow=0.012, radius=4, eps=2e-3):
+        """SAM2 masks run at 256x256 and miss thin parts (the pitcher's metal lip, its dark outer
+        wall against a dark background). Grow the mask a little, then let a colour guided filter
+        pull its boundary back onto the real RGB edge -> soft alpha that follows the true outline."""
+        if not trk.any():
+            return np.zeros(trk.shape, np.float32)
+        from dof.depth import fast_guided_filter
+        k = 2 * max(1, int(grow * self.W)) + 1
+        m = cv2.dilate(trk.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+        g = torch.from_numpy(self.frames[i]).permute(2, 0, 1)[None].float() / 255.0
+        src = torch.from_numpy(m.astype(np.float32))[None, None]
+        a = fast_guided_filter(g, src, radius=radius, eps=eps, subsample=2)[0, 0].clamp(0, 1).numpy()
+        # never extend beyond the grown mask, never drop the SAM2 core
+        a = np.where(m > 0, a, 0.0)
+        a = np.maximum(a, cv2.erode(trk.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(np.float32))
+        # sharpen the transition to a ~3 px ramp
+        return np.clip((a - 0.5) * 3.0 + 0.5, 0, 1).astype(np.float32)
 
     # -- focus ---------------------------------------------------------------------------------
     def subject_focus(self, disp_norm_lowres, i, pct=70):
@@ -394,6 +437,8 @@ class SubjectProtector:
         d_bg = -F.max_pool2d(-dm, k, stride=1, padding=b)[0, 0]
         fix = band & (d < z_focus + near_limit) & (d - d_bg > step)
         d = torch.where(fix, d_bg, d)
-        # 2) inside: the subject never inherits background depth
-        d = torch.where(M, torch.full_like(d, float(z_focus)), d)
+        # 2) inside: the subject never inherits background depth (hard on the glass, edge-snapped
+        #    soft blend on tracked parts so their outline follows the real RGB edge)
+        A = torch.from_numpy(mt["alpha"]).to(d.device)
+        d = d + A * (float(z_focus) - d)
         return d, mt
